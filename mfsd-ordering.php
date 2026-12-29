@@ -2,13 +2,16 @@
 /**
  * Plugin Name: MFSD Ordering Utility
  * Description: Shared course ordering, task sequencing and student progress utility for all MFSD plugins.
- * Version:     1.6.0
+ * Version:     2.0.0
  * Author:      s47d
  */
 
 if ( ! defined( 'ABSPATH' ) ) exit;
 
-define( 'MFSD_ORDERING_VERSION', '1.6.0' );
+define( 'MFSD_ORDERING_VERSION', '2.0.0' );
+
+require_once __DIR__ . '/includes/class-mfsd-pacing.php';
+require_once __DIR__ . '/includes/pacing-api.php';
 
 // ─────────────────────────────────────────────
 // ACTIVATION & DB VERSIONING
@@ -21,11 +24,8 @@ function mfsd_ordering_activate() {
 }
 
 // Re-run on update if DB version has changed
-add_action( 'plugins_loaded', function () {
-    if ( get_option( 'mfsd_ordering_db_version' ) !== MFSD_ORDERING_VERSION ) {
-        mfsd_install_ordering_tables();
-    }
-} );
+// 2.0.0: a failed column migration is also retried (throttled), see mfsd_ordering_maybe_upgrade().
+add_action( 'plugins_loaded', 'mfsd_ordering_maybe_upgrade' );
 
 // ─────────────────────────────────────────────
 // TABLE INSTALLATION
@@ -34,7 +34,7 @@ add_action( 'plugins_loaded', function () {
 function mfsd_install_ordering_tables() {
     global $wpdb;
     $c = $wpdb->get_charset_collate();
-    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+    if ( ! function_exists( 'dbDelta' ) ) require_once ABSPATH . 'wp-admin/includes/upgrade.php';
 
     // Courses
     dbDelta( "CREATE TABLE IF NOT EXISTS {$wpdb->prefix}mfsd_courses (
@@ -99,6 +99,13 @@ function mfsd_install_ordering_tables() {
         UNIQUE KEY uq_enrolment (student_id, course_id)
     ) $c;" );
 
+    // 2.0.0 — pacing columns. dbDelta can't add columns to tables created with
+    // CREATE TABLE IF NOT EXISTS, so they are added here with SHOW COLUMNS + ALTER.
+    // This runs on plugins_loaded for any request after an update (Deployer never
+    // runs activation hooks), before the version option is written.
+    mfsd_ordering_install_log_table();
+    mfsd_ordering_migrate_columns();
+
     update_option( 'mfsd_ordering_db_version', MFSD_ORDERING_VERSION );
 }
 
@@ -159,40 +166,20 @@ function mfsd_get_progress_row( $student_id, $task_slug ) {
  * @return string
  */
 function mfsd_get_task_status( $student_id, $task_slug ) {
-    global $wpdb;
-
     $task = mfsd_get_task_order_row( $task_slug );
     if ( ! $task ) return 'not_configured';
 
     $progress = mfsd_get_progress_row( $student_id, $task_slug );
-
     if ( $progress ) {
         if ( $progress->status === 'completed'   ) return 'completed';
         if ( $progress->status === 'in_progress' ) return 'in_progress';
     }
 
-    // Check prerequisites: every task with a lower sequence_order in the
-    // same course must have a 'completed' progress record for this student.
-    if ( $task->sequence_order > 1 ) {
-        $incomplete = (int) $wpdb->get_var( $wpdb->prepare(
-            "SELECT COUNT(*)
-             FROM   {$wpdb->prefix}mfsd_task_order  t
-             LEFT   JOIN {$wpdb->prefix}mfsd_task_progress p
-                    ON  p.task_slug  = t.task_slug
-                    AND p.student_id = %d
-             WHERE  t.course_id      = %d
-               AND  t.sequence_order < %d
-               AND  t.active         = 1
-               AND  (p.status IS NULL OR p.status != 'completed')",
-            $student_id,
-            $task->course_id,
-            $task->sequence_order
-        ) );
-
-        if ( $incomplete > 0 ) return 'locked';
-    }
-
-    return 'available';
+    // 2.0.0: locked by sequence (an earlier task not complete) or, for a paced
+    // student, by the course schedule / a missing start date. Still 'locked',
+    // because callers test === 'locked'. mfsd_get_task_lock() gives the reason.
+    $lock = mfsd_get_task_lock( $student_id, $task_slug, $task, $progress ?: null );
+    return $lock['reason'] ? 'locked' : 'available';
 }
 
 /**
@@ -313,33 +300,47 @@ function mfsd_get_courses() {
  * @param  string $task_slug  The slug of the locked task.
  * @return string             HTML string safe to return from a shortcode.
  */
-function mfsd_ordering_locked_message( $task_slug ) {
+function mfsd_ordering_locked_message( $task_slug, $student_id = 0 ) {
     global $wpdb;
 
+    $student_id = (int) ( $student_id ?: get_current_user_id() );
     $task       = mfsd_get_task_order_row( $task_slug );
-    $first_name = 'the first activity in this course';
-    $student_id = get_current_user_id();
+    $title      = 'Activity Locked';
+    $text       = 'You need to complete <strong>the first activity in this course</strong> before you can start this activity.';
 
     if ( $task ) {
-        // Find the first task in this course whose progress is not 'completed'
-        // for this student — that is the actual place they need to start.
-        $first_incomplete = $wpdb->get_row( $wpdb->prepare(
-            "SELECT t.display_name
-             FROM   {$wpdb->prefix}mfsd_task_order t
-             LEFT   JOIN {$wpdb->prefix}mfsd_task_progress p
-                    ON  p.task_slug  = t.task_slug
-                    AND p.student_id = %d
-             WHERE  t.course_id = %d
-               AND  t.active    = 1
-               AND  ( p.status IS NULL OR p.status != 'completed' )
-             ORDER  BY t.sequence_order ASC
-             LIMIT  1",
-            $student_id,
-            $task->course_id
-        ) );
-
-        if ( $first_incomplete ) {
-            $first_name = $first_incomplete->display_name;
+        $lock = mfsd_get_task_lock( $student_id, $task_slug );
+        if ( $lock['reason'] === 'no_start_date' ) {
+            $title = 'Not open yet';
+            $text  = 'Your course hasn\'t got a start date yet. Ask your parent to get in touch and we\'ll sort it.';
+        } else {
+            // Point at the child's first unfinished task. If that task is itself
+            // waiting for its date, give the date (spec 3.3).
+            $rows = $wpdb->get_results( $wpdb->prepare(
+                "SELECT t.task_slug, t.display_name, COALESCE(p.status,'') AS pstatus
+                 FROM   {$wpdb->prefix}mfsd_task_order t
+                 LEFT   JOIN {$wpdb->prefix}mfsd_task_progress p
+                        ON  p.task_slug = t.task_slug AND p.student_id = %d
+                 WHERE  t.course_id = %d AND t.active = 1
+                 ORDER  BY t.sequence_order ASC",
+                $student_id, $task->course_id
+            ) );
+            $ctx  = mfsd_ordering_pacing_context( $student_id, $task->course_id );
+            $list = [];
+            foreach ( $rows as $r ) {
+                $list[] = [ 'slug' => $r->task_slug, 'name' => $r->display_name, 'progress' => $r->pstatus,
+                            'unlock_at' => mfsd_ordering_ctx_unlock_at( $ctx, $r->task_slug ) ];
+            }
+            $target = MFSD_Pacing::message_target( $list, mfsd_ordering_now()->format( 'Y-m-d H:i:s' ) );
+            if ( $target && $target['kind'] === 'date' ) {
+                $when  = mfsd_ordering_format_unlock( $target['unlock_at'] );
+                $title = 'Not open yet';
+                $text  = $target['slug'] === $task_slug
+                    ? 'This activity opens on <strong>' . esc_html( $when ) . '</strong>. Steve will see you then.'
+                    : 'Your next activity, <strong>' . esc_html( $target['name'] ) . '</strong>, opens on <strong>' . esc_html( $when ) . '</strong>. Steve will see you then.';
+            } elseif ( $target ) {
+                $text = 'You need to complete <strong>' . esc_html( $target['name'] ) . '</strong> before you can start this activity.';
+            }
         }
     }
 
@@ -347,11 +348,8 @@ function mfsd_ordering_locked_message( $task_slug ) {
     ?>
     <div style="max-width:600px;margin:40px auto;padding:32px;background:#fff;border:1px solid #e5e5e5;border-radius:14px;box-shadow:0 2px 8px rgba(0,0,0,.06);text-align:center;font-family:system-ui,-apple-system,sans-serif;">
         <div style="font-size:48px;margin-bottom:16px;">🔒</div>
-        <h3 style="margin:0 0 12px;font-size:20px;color:#1d2327;">Activity Locked</h3>
-        <p style="color:#555;font-size:16px;line-height:1.6;margin:0 0 20px;">
-            You need to complete <strong><?php echo esc_html( $first_name ); ?></strong>
-            before you can start this activity.
-        </p>
+        <h3 style="margin:0 0 12px;font-size:20px;color:#1d2327;"><?php echo esc_html( $title ); ?></h3>
+        <p style="color:#555;font-size:16px;line-height:1.6;margin:0 0 20px;"><?php echo wp_kses( $text, [ 'strong' => [] ] ); ?></p>
         <a href="javascript:history.back()"
            style="display:inline-block;padding:10px 24px;background:#111;color:#fff;border-radius:10px;text-decoration:none;font-size:14px;font-weight:600;">
             ← Go Back
@@ -359,6 +357,14 @@ function mfsd_ordering_locked_message( $task_slug ) {
     </div>
     <?php
     return ob_get_clean();
+}
+
+/** "Wednesday 14 January at 7am" from a site-local Y-m-d H:i:s. */
+function mfsd_ordering_format_unlock( $local ) {
+    $d = DateTimeImmutable::createFromFormat( 'Y-m-d H:i:s', (string) $local, wp_timezone() );
+    if ( ! $d ) return (string) $local;
+    $time = $d->format( 'i' ) === '00' ? $d->format( 'ga' ) : $d->format( 'g:ia' );
+    return $d->format( 'l j F' ) . ' at ' . $time;
 }
 
 /**
