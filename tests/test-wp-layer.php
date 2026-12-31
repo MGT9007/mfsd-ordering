@@ -29,6 +29,14 @@ function wp_kses( $s, $allowed ) { return $s; }
 function admin_url( $p = '' ) { return 'https://example.test/wp-admin/' . $p; }
 function wp_mail( $to, $s, $b ) { $GLOBALS['fake']['mail'][] = [ $to, $s ]; return true; }
 function get_users() { return []; }
+function home_url( $p = '' ) { return 'https://academy.test' . ( $p === '' ? '' : '/' . ltrim( $p, '/' ) ); }
+function add_query_arg( $k, $v, $u ) { return $u . ( strpos( $u, '?' ) === false ? '?' : '&' ) . $k . '=' . $v; }
+function get_permalink( $p ) { $id = is_object( $p ) ? $p->ID : $p; return $GLOBALS['fake']['permalinks'][ is_object( $p ) ? 'obj:' . $p->post_name . ':' . $p->post_parent : $id ] ?? ''; }
+function is_404() { return $GLOBALS['fake']['is_404'] ?? false; }
+function get_post_status( $id ) { return $GLOBALS['fake']['post_status'][ $id ] ?? 'publish'; }
+class Redirected extends Exception {}
+function wp_safe_redirect( $to, $code = 302 ) { $GLOBALS['fake']['redirect'] = [ $to, $code ]; throw new Redirected(); }
+function get_pages( $a ) { return $GLOBALS['fake']['children'][ $a['child_of'] ] ?? []; }
 if ( ! function_exists( 'mb_substr' ) ) { function mb_substr( $s, $a, $l = null ) { return substr( $s, $a, $l ); } }
 if ( ! defined( 'OBJECT' ) ) define( 'OBJECT', 'OBJECT' );
 if ( ! defined( 'ARRAY_A' ) ) define( 'ARRAY_A', 'ARRAY_A' );
@@ -83,6 +91,10 @@ class Fake_WPDB {
     }
     function get_results( $q, $out = OBJECT ) {
         $this->queries++;
+        if ( strpos( $q, 'SELECT task_slug, page_url FROM wp_mfsd_task_order' ) !== false ) {
+            $active_only = strpos( $q, 'active = 1' ) !== false;
+            $r = []; foreach ( $this->page_urls as $k => $v ) if ( $v !== '' && $v !== null && ! ( $active_only && in_array( $k, $this->inactive, true ) ) ) $r[] = (object) [ 'task_slug' => $k, 'page_url' => $v ]; return $r;
+        }
         if ( strpos( $q, 'AS slug, unlock_day, active' ) !== false ) {
             $r = [];
             foreach ( $this->sorted() as $t ) $r[] = [ 'slug' => $t['task_slug'], 'unlock_day' => $t['unlock_day'], 'active' => $t['active'] ];
@@ -100,8 +112,11 @@ class Fake_WPDB {
         return [];
     }
     private function sorted() { $t = $this->tasks; usort( $t, function ( $a, $b ) { return $a['sequence_order'] <=> $b['sequence_order']; } ); return $t; }
+    public $page_urls = []; public $inactive = [];
     function get_var( $q ) {
         $this->queries++;
+        if ( preg_match( "/SELECT page_url FROM wp_mfsd_task_order WHERE task_slug = '([^']+)'/", $q, $m ) ) return $this->page_urls[ $m[1] ] ?? null;
+        if ( preg_match( "/SELECT task_slug FROM wp_mfsd_task_order/", $q ) ) return null;
         if ( preg_match( '/p\.student_id = (\d+).*t\.course_id\s+= (\d+).*t\.sequence_order < (\d+)/s', $q, $m ) ) {
             $n = 0;
             foreach ( $this->tasks as $t ) {
@@ -121,6 +136,7 @@ class Fake_WPDB {
     }
     function update( $t, $d, $w ) {
         $this->queries++;
+        if ( $t === 'wp_mfsd_task_order' && isset( $w['page_url'] ) ) { foreach ( $this->page_urls as $k => $v ) if ( $v === $w['page_url'] ) $this->page_urls[ $k ] = $d['page_url']; return 1; }
         if ( $t === 'wp_mfsd_enrolments' && isset( $this->enrolments[ $w['id'] ] ) ) $this->enrolments[ $w['id'] ] = array_merge( $this->enrolments[ $w['id'] ], $d );
         return 1;
     }
@@ -180,7 +196,7 @@ t_eq( false, mfsd_ordering_pacing_context( 10, 1, true )['paced'], 'student not 
 fake_reset( 0 ); // a newly added pacing_enabled column is 0
 $GLOBALS['fake']['options']['mfsd_ordering_db_version'] = '1.6.0';
 mfsd_ordering_maybe_upgrade();
-t_eq( '2.0.0', get_option( 'mfsd_ordering_db_version' ), 'version recorded after a clean upgrade' );
+t_eq( MFSD_ORDERING_VERSION, get_option( 'mfsd_ordering_db_version' ), 'version recorded after a clean upgrade' );
 t_true( mfsd_ordering_schema_ok(), 'front-end request migrated the columns' );
 t_eq( 'available', mfsd_get_task_status( 10, 'solution_lens' ), 'and locks nobody (pacing off by default on a new column)' );
 
@@ -285,3 +301,66 @@ $GLOBALS['fake']['caps'] = [];
 t_eq( 'forbidden', mfsd_set_pacing_override( 10, 1, 'off' )->get_error_code(), 'non-admin cannot set a test family' );
 
 unset( $GLOBALS['mfsd_ordering_now_override'] );
+
+// ── Task page addresses (section 6) ────────────────────────
+fake_migrated( 0 );
+$wpdb->page_urls = [ 'dream_life' => '/foundation/dream-life/' ];
+t_eq( 'https://academy.test/foundation/dream-life/', mfsd_get_task_page_url( 'dream_life', '/foundation/week-2/dream-life/' ), 'Task Order page address wins' );
+t_eq( 'https://academy.test/foundation/dream-life/?student_id=10', mfsd_get_task_page_url( 'dream_life', '', 10 ), 'with student_id for parent links' );
+t_eq( 'https://academy.test/foundation/week-2/wider-interests/', mfsd_get_task_page_url( 'wider_interests', '/foundation/week-2/wider-interests/' ), 'no page address yet: the plugin fallback' );
+t_eq( '', mfsd_get_task_page_url( 'unknown' ), 'nothing known: empty' );
+$wpdb->page_urls['who_inspired'] = 'https://academy.test/foundation/who-inspired/';
+t_eq( [ 'dream_life' => 'https://academy.test/foundation/dream-life/', 'who_inspired' => 'https://academy.test/foundation/who-inspired/' ], mfsd_get_task_page_urls(), 'every task with a page address, absolute' );
+
+// ── A moved page: old address remembered, Task Order follows ──
+fake_migrated( 0 );
+$wpdb->page_urls = [ 'dream_life' => '/foundation/week-2/dream-life/' ];
+$before = (object) [ 'ID' => 147, 'post_type' => 'page', 'post_status' => 'publish', 'post_name' => 'dream-life', 'post_parent' => 20 ];
+$after  = (object) [ 'ID' => 147, 'post_type' => 'page', 'post_status' => 'publish', 'post_name' => 'dream-life', 'post_parent' => 1 ];
+$GLOBALS['fake']['permalinks'] = [ 'obj:dream-life:20' => 'https://academy.test/foundation/week-2/dream-life/', 147 => 'https://academy.test/foundation/dream-life/' ];
+mfsd_ordering_page_moved( 147, $after, $before );
+t_eq( [ '/foundation/week-2/dream-life/' => 147 ], get_option( 'mfsd_ordering_moved_pages' ), 'old address remembered' );
+t_eq( '/foundation/dream-life/', $wpdb->page_urls['dream_life'], 'Task Order page address follows the move' );
+$wpdb->page_urls['wider'] = '/elsewhere/';
+mfsd_ordering_page_moved( 147, $after, $after );
+t_eq( 1, count( get_option( 'mfsd_ordering_moved_pages' ) ), 'saved without moving: nothing recorded' );
+$post = (object) [ 'ID' => 5, 'post_type' => 'post', 'post_status' => 'publish', 'post_name' => 'x', 'post_parent' => 0 ];
+mfsd_ordering_page_moved( 5, $post, (object) [ 'ID' => 5, 'post_type' => 'post', 'post_status' => 'publish', 'post_name' => 'y', 'post_parent' => 0 ] );
+t_eq( 1, count( get_option( 'mfsd_ordering_moved_pages' ) ), 'blog posts ignored' );
+
+// ── Redirects (review S3) ──────────────────────────────────
+function try_redirect( $uri ) { $_SERVER['REQUEST_URI'] = $uri; $GLOBALS['fake']['redirect'] = null; try { mfsd_ordering_redirect_moved(); } catch ( Redirected $e ) {} return $GLOBALS['fake']['redirect']; }
+update_option( 'mfsd_ordering_moved_pages', [ '/foundation/week-2/dream-life/' => 147 ] );
+$GLOBALS['fake']['permalinks'][147] = 'https://academy.test/foundation/dream-life/';
+$GLOBALS['fake']['is_404'] = true;
+t_eq( [ 'https://academy.test/foundation/dream-life/?student_id=10', 301 ], try_redirect( '/foundation/week-2/dream-life/?student_id=10' ), 'old address 301s to the page, query kept' );
+t_eq( [ 'https://academy.test/foundation/dream-life/', 301 ], try_redirect( '/foundation/week-2/dream-life' ), 'without a trailing slash too' );
+t_eq( null, try_redirect( '/foundation/other/' ), 'unknown address: no redirect' );
+$GLOBALS['fake']['post_status'][147] = 'draft';
+t_eq( null, try_redirect( '/foundation/week-2/dream-life/' ), 'page no longer published: no redirect' );
+$GLOBALS['fake']['post_status'][147] = 'publish';
+$GLOBALS['fake']['is_404'] = false;
+t_eq( null, try_redirect( '/foundation/week-2/dream-life/' ), 'the old address is in use again (not a 404): no redirect' );
+$GLOBALS['fake']['is_404'] = false;
+
+// ── Page address list: active rows only, one query per request (review S2 / minor) ──
+fake_migrated( 0 );
+$wpdb->page_urls = [ 'dream_life' => '/foundation/dream-life/', 'old_task' => '/foundation/old/' ];
+$wpdb->inactive = [ 'old_task' ];
+mfsd_ordering_reset_cache();
+t_eq( [ 'dream_life' => 'https://academy.test/foundation/dream-life/' ], mfsd_get_task_page_urls(), 'inactive rows left out' );
+$wpdb->queries = 0;
+for ( $i = 0; $i < 8; $i++ ) mfsd_get_task_page_urls();
+t_eq( 0, $wpdb->queries, 'eight calls in one request: no extra queries' );
+
+// A parent page moves: its children's old addresses are remembered too.
+fake_migrated( 0 );
+$wpdb->page_urls = [ 'rag_week_2' => '/foundation/week-2/week-2-rag/' ];
+$pb = (object) [ 'ID' => 20, 'post_type' => 'page', 'post_status' => 'publish', 'post_name' => 'week-2', 'post_parent' => 1 ];
+$pa = (object) [ 'ID' => 20, 'post_type' => 'page', 'post_status' => 'publish', 'post_name' => 'week-2-old', 'post_parent' => 1 ];
+$GLOBALS['fake']['permalinks'] = [ 'obj:week-2:1' => 'https://academy.test/foundation/week-2/', 20 => 'https://academy.test/foundation/week-2-old/', 30 => 'https://academy.test/foundation/week-2-old/week-2-rag/' ];
+$GLOBALS['fake']['children'][20] = [ (object) [ 'ID' => 30 ] ];
+mfsd_ordering_page_moved( 20, $pa, $pb );
+$map = get_option( 'mfsd_ordering_moved_pages' );
+t_eq( 30, $map['/foundation/week-2/week-2-rag/'] ?? null, 'child page old address remembered' );
+t_eq( '/foundation/week-2-old/week-2-rag/', $wpdb->page_urls['rag_week_2'], 'child task page address follows' );

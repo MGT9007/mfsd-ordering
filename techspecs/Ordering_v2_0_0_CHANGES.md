@@ -47,3 +47,9 @@ HP Debate checking its own lock (and its section 7 test), week-free page URLs in
 
 ## Tests and mbstring
 The tests define an `mb_substr` fallback if PHP has no mbstring. WordPress supplies its own on the site.
+
+# 2.1.0 — week-free page addresses (#27 step 3, batch 1)
+- `mfsd_get_task_page_url( $slug, $fallback_path = '', $student_id = 0 )`, `mfsd_get_task_page_urls()`.
+- Moved pages: `post_updated` remembers a page's (and its child pages') old address in `mfsd_ordering_moved_pages`, updates any Task Order page address that pointed at it, and `template_redirect` 301s the old address (query kept) on a 404.
+- `mfsd_get_task_page_urls()`: active rows only, cached per request.
+- `includes/class-mfsd-page-moves.php` (pure, tested), `includes/page-urls.php`. Tests: 147 (redirect: 404 only, query kept, unpublished target, address in use again).

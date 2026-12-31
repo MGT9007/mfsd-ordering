@@ -2,16 +2,18 @@
 /**
  * Plugin Name: MFSD Ordering Utility
  * Description: Shared course ordering, task sequencing and student progress utility for all MFSD plugins.
- * Version:     2.0.0
+ * Version:     2.1.0
  * Author:      s47d
  */
 
 if ( ! defined( 'ABSPATH' ) ) exit;
 
-define( 'MFSD_ORDERING_VERSION', '2.0.0' );
+define( 'MFSD_ORDERING_VERSION', '2.1.0' );
 
 require_once __DIR__ . '/includes/class-mfsd-pacing.php';
 require_once __DIR__ . '/includes/pacing-api.php';
+require_once __DIR__ . '/includes/class-mfsd-page-moves.php';
+require_once __DIR__ . '/includes/page-urls.php';
 
 // ─────────────────────────────────────────────
 // ACTIVATION & DB VERSIONING
